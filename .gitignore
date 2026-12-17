@@ -1,0 +1,20 @@
+# Environment & Secrets
+.env
+
+# Virtual Environment
+.venv/
+venv/
+
+# Persistent Browser Profile & SQLite Database
+data/
+logs/
+reports/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Stray local artifacts
+Settings)
