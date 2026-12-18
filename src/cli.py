@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument(
         "--source",
         default="manual",
-        choices=["manual", "scheduled", "dashboard"],
+        choices=["manual", "scheduled", "logon", "startup", "dashboard"],
         help="Trigger source recorded in run history.",
     )
     run_p.add_argument("--account-id", type=int, default=None, help="Run specific account ID.")
@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     run_all_p.add_argument(
         "--source",
         default="manual",
-        choices=["manual", "scheduled", "dashboard"],
+        choices=["manual", "scheduled", "logon", "startup", "dashboard"],
         help="Trigger source recorded in run history.",
     )
 
@@ -142,8 +142,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.command == "run":
-        if args.source == "scheduled" and args.account_id is None:
-            res = run_all_accounts(trigger_source="scheduled", allow_auto_submit=True)
+        if args.source in ("scheduled", "logon", "startup") and args.account_id is None:
+            res = run_all_accounts(trigger_source=args.source, allow_auto_submit=True)
             print(f"[{res.get('status')}] {res.get('message')}")
             return 0 if res.get("status") in ("completed", "cancelled") else 1
         if args.account_id is not None:

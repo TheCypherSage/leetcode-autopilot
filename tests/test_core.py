@@ -321,6 +321,7 @@ std::vector<int> twoSum(std::vector<int>& nums, int target) { return {}; }
                 gemini_api_key="AIzaDummyKeyForUnitTesting123456",
                 daily_target_count=1,
             )
+            test_db.update_account(1, daily_target_count=1)
             fake_page = MagicMock()
             fake_page.url = "https://leetcode.com/problems/two-sum/description/"
             fake_page.is_closed.return_value = False
@@ -629,6 +630,7 @@ std::vector<int> twoSum(std::vector<int>& nums, int target) { return {}; }
                 gemini_api_key="AIzaDummyKeyForUnitTesting123456",
                 daily_target_count=1,
             )
+            test_db.update_account(1, daily_target_count=1)
             mock_ctx = MagicMock()
             fake_page = MagicMock()
             fake_page.url = "https://leetcode.com/problems/two-sum/description/"

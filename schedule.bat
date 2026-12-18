@@ -5,7 +5,8 @@ cd /d "%~dp0"
 
 set "TASK_NAME=LeetCodeAutopilotDaily"
 set "PROJECT_DIR=%~dp0"
-set "RUN_BAT=%PROJECT_DIR%run.bat"
+if "%PROJECT_DIR:~-1%"=="\" set "PROJECT_DIR=%PROJECT_DIR:~0,-1%"
+set "RUN_BAT=%PROJECT_DIR%\run.bat"
 
 if not exist ".venv\Scripts\python.exe" (
     echo [ERROR] Virtual environment not found. Run setup.bat first.
@@ -23,13 +24,24 @@ if "%LOCAL_TIME%"=="" (
 
 echo Registering Windows Task Scheduler job "%TASK_NAME%"...
 echo Project directory : %PROJECT_DIR%
-echo Target schedule   : 05:30 PM IST (local clock: %LOCAL_TIME%)
+echo Daily trigger     : 05:30 PM IST (local clock: %LOCAL_TIME%)
+echo Startup trigger   : At Log On for %USERDOMAIN%\%USERNAME% (once-per-day SQLite guard)
 echo Command           : "%RUN_BAT%" --scheduled
 
-schtasks /Create /TN "%TASK_NAME%" /TR "cmd.exe /c \"\"%RUN_BAT%\" --scheduled\"" /SC DAILY /ST %LOCAL_TIME% /F
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$taskName = '%TASK_NAME%';" ^
+  "$projDir = '%PROJECT_DIR%';" ^
+  "$runBat = '%RUN_BAT%';" ^
+  "$userId = if ($env:USERDOMAIN) { \"$env:USERDOMAIN\$env:USERNAME\" } else { $env:USERNAME };" ^
+  "$tDaily = New-ScheduledTaskTrigger -Daily -At '%LOCAL_TIME%';" ^
+  "$tLogon = New-ScheduledTaskTrigger -AtLogOn -User $userId;" ^
+  "$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/c \"\"' + $runBat + '\" --scheduled\"') -WorkingDirectory $projDir;" ^
+  "$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited;" ^
+  "$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2);" ^
+  "Register-ScheduledTask -TaskName $taskName -Trigger @($tDaily, $tLogon) -Action $action -Principal $principal -Settings $settings -Description 'LeetCode Autopilot adaptive daily & once-per-day startup runner (protected by SQLite daily_execution_log).' -Force | Out-Null"
 
 if errorlevel 1 (
-    echo [ERROR] Failed to create scheduled task.
+    echo [ERROR] Failed to register scheduled task.
     pause
     exit /b 1
 )
@@ -43,8 +55,11 @@ if errorlevel 1 (
 )
 
 echo.
-echo [SUCCESS] Scheduled task "%TASK_NAME%" created!
-echo Daily execution: 05:30 PM IST
+echo [SUCCESS] Scheduled task "%TASK_NAME%" updated!
+echo Triggers          : Daily 05:30 PM IST + At Log On (%USERDOMAIN%\%USERNAME%)
+echo StartWhenAvailable: Enabled
+echo MultipleInstances : IgnoreNew
+echo WorkingDirectory  : %PROJECT_DIR%
 echo.
 echo To inspect:
 echo schtasks /Query /TN "%TASK_NAME%" /V /FO LIST

@@ -68,11 +68,14 @@ def ensure_directories() -> None:
 
 
 def get_tz(tz_name: str = "Asia/Kolkata") -> timezone | ZoneInfo:
-    """Return ZoneInfo for tz_name, falling back to fixed IST (+05:30) if tzdata is missing."""
+    """Return ZoneInfo for tz_name, supporting 'local' and falling back to fixed IST (+05:30)."""
+    clean = (tz_name or "").strip()
+    if clean.lower() == "local":
+        return datetime.now().astimezone().tzinfo or IST_OFFSET
     try:
-        return ZoneInfo(tz_name)
+        return ZoneInfo(clean or "Asia/Kolkata")
     except ZoneInfoNotFoundError:
-        if tz_name in ("Asia/Kolkata", "Asia/Calcutta", "IST"):
+        if clean in ("Asia/Kolkata", "Asia/Calcutta", "IST"):
             return IST_OFFSET
         return datetime.now().astimezone().tzinfo or IST_OFFSET
 
@@ -115,6 +118,10 @@ class Settings:
     difficulty_mode: str = "progressive"
     allow_retries: bool = False
     max_sample_fix_attempts: int = MAX_CORRECTION_ATTEMPTS
+    max_attempts_per_daily_run: int = 20
+    max_consecutive_gen_failures: int = 3
+    max_network_retries: int = 3
+    max_execution_minutes: int = 60
     dashboard_port: int = 8501
     app_timezone: str = "Asia/Kolkata"
     programming_language: str = LEETCODE_LANGUAGE_NAME
@@ -217,6 +224,10 @@ def load_settings() -> Settings:
             0,
             MAX_CORRECTION_ATTEMPTS,
         ),
+        max_attempts_per_daily_run=_parse_int(get_val("MAX_ATTEMPTS_PER_DAILY_RUN", "20"), 20, 1, 100),
+        max_consecutive_gen_failures=_parse_int(get_val("MAX_CONSECUTIVE_GEN_FAILURES", "3"), 3, 1, 10),
+        max_network_retries=_parse_int(get_val("MAX_NETWORK_RETRIES", "3"), 3, 0, 10),
+        max_execution_minutes=_parse_int(get_val("MAX_EXECUTION_MINUTES", "60"), 60, 1, 360),
         dashboard_port=_parse_int(get_val("DASHBOARD_PORT", "8501"), 8501, 1024, 65535),
         app_timezone=get_val("APP_TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata",
     )

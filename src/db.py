@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -37,11 +38,32 @@ class Database:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 30000;")
         try:
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _atomic_write(self) -> Iterator[sqlite3.Connection]:
+        """Acquire an immediate SQLite write lock to serialize racing triggers."""
+        conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
             raise
         finally:
             conn.close()
@@ -142,6 +164,33 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_audit_account ON submission_audit_log(account_id);
                 CREATE INDEX IF NOT EXISTS idx_audit_attempt ON submission_audit_log(attempt_id);
+
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS daily_execution_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    local_execution_date TEXT NOT NULL,
+                    started_at TEXT NOT NULL DEFAULT '',
+                    completed_at TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'WAITING_FOR_DAILY_RUN',
+                    daily_target INTEGER NOT NULL DEFAULT 5,
+                    accepted_count INTEGER NOT NULL DEFAULT 0,
+                    attempted_count INTEGER NOT NULL DEFAULT 0,
+                    last_problem_id TEXT NOT NULL DEFAULT '',
+                    error_details TEXT NOT NULL DEFAULT '',
+                    trigger_source TEXT NOT NULL DEFAULT 'manual',
+                    owner_pid INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE(account_id, local_execution_date)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_daily_exec_acct_date ON daily_execution_log(account_id, local_execution_date);
+                CREATE INDEX IF NOT EXISTS idx_daily_exec_date_status ON daily_execution_log(local_execution_date, status);
                 """
             )
             self._migrate_schema_and_data(conn)
@@ -247,6 +296,22 @@ class Database:
 
         conn.execute("UPDATE runs SET account_id = ? WHERE account_id IS NULL", (default_id,))
         conn.execute("UPDATE problem_attempts SET account_id = ? WHERE account_id IS NULL", (default_id,))
+
+        # Record versioned schema migrations safely without disturbing existing rows
+        now = _utc_or_app_iso()
+        migrations = [
+            (1, "Multi-account isolation and submission audit log schema"),
+            (2, "Persistent once-per-day execution lock (daily_execution_log)"),
+        ]
+        for ver, desc in migrations:
+            existing = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?", (ver,)
+            ).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                    (ver, desc, now),
+                )
 
     # ---------------- Account CRUD ----------------
 
@@ -562,6 +627,30 @@ class Database:
                 """,
                 (now,),
             )
+            in_flight_daily = conn.execute(
+                """
+                SELECT id, owner_pid FROM daily_execution_log
+                WHERE status IN ('RUNNING', 'RECOVERING')
+                """
+            ).fetchall()
+            current_pid = os.getpid()
+            for drow in in_flight_daily:
+                opid = int(drow["owner_pid"] or 0)
+                if opid <= 0 or opid == current_pid or not is_pid_alive(opid):
+                    conn.execute(
+                        """
+                        UPDATE daily_execution_log
+                        SET status = 'INTERRUPTED',
+                            owner_pid = 0,
+                            error_details = CASE
+                                WHEN error_details = '' THEN 'Previous daily execution ended unexpectedly; ready for safe recovery.'
+                                ELSE error_details
+                            END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, int(drow["id"])),
+                    )
 
     def create_attempt(
         self,
@@ -925,6 +1014,394 @@ class Database:
                 (date_str, aid),
             ).fetchall()
             return {str(r["title_slug"]) for r in rows}
+
+    # ---------------- Persistent Once-Per-Day Execution Lock ----------------
+
+    def _compute_daily_counts(
+        self, conn: sqlite3.Connection, account_id: int, local_execution_date: str
+    ) -> tuple[int, int, str]:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(DISTINCT CASE WHEN verdict = 'Accepted' THEN title_slug END) AS accepted_cnt,
+                COUNT(*) AS attempted_cnt
+            FROM problem_attempts
+            WHERE account_id = ? AND date_selected = ?
+            """,
+            (account_id, local_execution_date),
+        ).fetchone()
+        last_row = conn.execute(
+            """
+            SELECT problem_id FROM problem_attempts
+            WHERE account_id = ? AND date_selected = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (account_id, local_execution_date),
+        ).fetchone()
+        accepted_cnt = int(row["accepted_cnt"] or 0) if row else 0
+        attempted_cnt = int(row["attempted_cnt"] or 0) if row else 0
+        last_pid = str(last_row["problem_id"] or "") if last_row else ""
+        return accepted_cnt, attempted_cnt, last_pid
+
+    def claim_daily_execution(
+        self,
+        account_id: int,
+        local_execution_date: str,
+        daily_target: int,
+        *,
+        trigger_source: str = "manual",
+        owner_pid: int | None = None,
+        tz_name: str = "Asia/Kolkata",
+    ) -> tuple[bool, dict[str, Any], str]:
+        """Atomically claim or inspect today's execution slot for one account.
+
+        Returns (acquired, row_dict, reason) where reason is one of:
+        - 'started': new execution slot claimed for today
+        - 'recovering_interrupted': safely resuming a previously interrupted/crashed run
+        - 'manual_resume': explicit manual run/resume after an earlier non-completed stop
+        - 'already_completed_today': daily_target genuine Accepted problems already confirmed
+        - 'already_running': another live process/thread holds the active slot
+        - 'already_executed_today': automatic trigger blocked because today's execution already ran
+        """
+        aid = self._resolve_account_id(account_id)
+        now = _utc_or_app_iso(tz_name)
+        pid = int(owner_pid if owner_pid is not None else os.getpid())
+        target = max(1, int(daily_target))
+        is_auto_trigger = trigger_source in ("scheduled", "logon", "startup")
+
+        with self._atomic_write() as conn:
+            accepted_cnt, attempted_cnt, last_pid = self._compute_daily_counts(
+                conn, aid, local_execution_date
+            )
+            existing = conn.execute(
+                """
+                SELECT * FROM daily_execution_log
+                WHERE account_id = ? AND local_execution_date = ?
+                """,
+                (aid, local_execution_date),
+            ).fetchone()
+
+            if existing is None:
+                if accepted_cnt >= target:
+                    conn.execute(
+                        """
+                        INSERT INTO daily_execution_log (
+                            account_id, local_execution_date, started_at, completed_at, status,
+                            daily_target, accepted_count, attempted_count, last_problem_id,
+                            error_details, trigger_source, owner_pid, updated_at
+                        ) VALUES (?, ?, ?, ?, 'TARGET_COMPLETED', ?, ?, ?, ?, '', ?, 0, ?)
+                        """,
+                        (
+                            aid,
+                            local_execution_date,
+                            now,
+                            now,
+                            target,
+                            accepted_cnt,
+                            attempted_cnt,
+                            last_pid,
+                            trigger_source,
+                            now,
+                        ),
+                    )
+                    row = dict(
+                        conn.execute(
+                            "SELECT * FROM daily_execution_log WHERE account_id = ? AND local_execution_date = ?",
+                            (aid, local_execution_date),
+                        ).fetchone()
+                    )
+                    return False, row, "already_completed_today"
+
+                conn.execute(
+                    """
+                    INSERT INTO daily_execution_log (
+                        account_id, local_execution_date, started_at, completed_at, status,
+                        daily_target, accepted_count, attempted_count, last_problem_id,
+                        error_details, trigger_source, owner_pid, updated_at
+                    ) VALUES (?, ?, ?, '', 'RUNNING', ?, ?, ?, ?, '', ?, ?, ?)
+                    """,
+                    (
+                        aid,
+                        local_execution_date,
+                        now,
+                        target,
+                        accepted_cnt,
+                        attempted_cnt,
+                        last_pid,
+                        trigger_source,
+                        pid,
+                        now,
+                    ),
+                )
+                row = dict(
+                    conn.execute(
+                        "SELECT * FROM daily_execution_log WHERE account_id = ? AND local_execution_date = ?",
+                        (aid, local_execution_date),
+                    ).fetchone()
+                )
+                return True, row, "started"
+
+            ex = dict(existing)
+            ex_status = str(ex.get("status") or "")
+            ex_pid = int(ex.get("owner_pid") or 0)
+
+            if ex_status == "TARGET_COMPLETED" or accepted_cnt >= target:
+                conn.execute(
+                    """
+                    UPDATE daily_execution_log
+                    SET status = 'TARGET_COMPLETED',
+                        daily_target = ?,
+                        accepted_count = ?,
+                        attempted_count = ?,
+                        last_problem_id = CASE WHEN ? != '' THEN ? ELSE last_problem_id END,
+                        completed_at = CASE WHEN completed_at = '' THEN ? ELSE completed_at END,
+                        owner_pid = 0,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (target, accepted_cnt, attempted_cnt, last_pid, last_pid, now, now, int(ex["id"])),
+                )
+                row = dict(
+                    conn.execute("SELECT * FROM daily_execution_log WHERE id = ?", (int(ex["id"]),)).fetchone()
+                )
+                return False, row, "already_completed_today"
+
+            # Check live concurrent runner holding the lock
+            if ex_status in ("RUNNING", "RECOVERING") and ex_pid > 0 and is_pid_alive(ex_pid):
+                return False, ex, "already_running"
+
+            # Interrupted / crashed process recovery (dead PID or explicit INTERRUPTED status)
+            is_crashed_running = ex_status in ("RUNNING", "RECOVERING") and (
+                ex_pid <= 0 or not is_pid_alive(ex_pid)
+            )
+            if ex_status == "INTERRUPTED" or is_crashed_running:
+                conn.execute(
+                    """
+                    UPDATE daily_execution_log
+                    SET status = 'RECOVERING',
+                        daily_target = ?,
+                        accepted_count = ?,
+                        attempted_count = ?,
+                        last_problem_id = CASE WHEN ? != '' THEN ? ELSE last_problem_id END,
+                        trigger_source = ?,
+                        owner_pid = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (target, accepted_cnt, attempted_cnt, last_pid, last_pid, trigger_source, pid, now, int(ex["id"])),
+                )
+                row = dict(
+                    conn.execute("SELECT * FROM daily_execution_log WHERE id = ?", (int(ex["id"]),)).fetchone()
+                )
+                return True, row, "recovering_interrupted"
+
+            # Non-crashed terminal/paused state already recorded for today:
+            # Automatic triggers (5:30 PM / logon / startup) MUST NOT execute again on repeated logins.
+            if is_auto_trigger:
+                return False, ex, "already_executed_today"
+
+            # Explicit manual trigger may resume from PAUSED / FAILED / WAITING states
+            conn.execute(
+                """
+                UPDATE daily_execution_log
+                SET status = 'RUNNING',
+                    daily_target = ?,
+                    accepted_count = ?,
+                    attempted_count = ?,
+                    last_problem_id = CASE WHEN ? != '' THEN ? ELSE last_problem_id END,
+                    trigger_source = ?,
+                    owner_pid = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (target, accepted_cnt, attempted_cnt, last_pid, last_pid, trigger_source, pid, now, int(ex["id"])),
+            )
+            row = dict(
+                conn.execute("SELECT * FROM daily_execution_log WHERE id = ?", (int(ex["id"]),)).fetchone()
+            )
+            return True, row, "manual_resume"
+
+    def update_daily_execution(
+        self,
+        account_id: int,
+        local_execution_date: str,
+        *,
+        status: str | None = None,
+        daily_target: int | None = None,
+        accepted_count: int | None = None,
+        attempted_count: int | None = None,
+        last_problem_id: str | None = None,
+        error_details: str | None = None,
+        completed_at: str | None = None,
+        owner_pid: int | None = None,
+        tz_name: str = "Asia/Kolkata",
+    ) -> dict[str, Any] | None:
+        aid = self._resolve_account_id(account_id)
+        now = _utc_or_app_iso(tz_name)
+        fields: list[str] = ["updated_at = ?"]
+        values: list[Any] = [now]
+        mapping: dict[str, Any] = {
+            "status": status,
+            "daily_target": daily_target,
+            "accepted_count": accepted_count,
+            "attempted_count": attempted_count,
+            "last_problem_id": last_problem_id,
+            "error_details": error_details,
+            "completed_at": completed_at,
+            "owner_pid": owner_pid,
+        }
+        for col, val in mapping.items():
+            if val is not None:
+                fields.append(f"{col} = ?")
+                values.append(val)
+        values.extend([aid, local_execution_date])
+        with self._atomic_write() as conn:
+            conn.execute(
+                f"UPDATE daily_execution_log SET {', '.join(fields)} WHERE account_id = ? AND local_execution_date = ?",
+                values,
+            )
+            row = conn.execute(
+                "SELECT * FROM daily_execution_log WHERE account_id = ? AND local_execution_date = ?",
+                (aid, local_execution_date),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def sync_daily_execution_counts(
+        self,
+        account_id: int,
+        local_execution_date: str,
+        *,
+        daily_target: int | None = None,
+        last_problem_id: str | None = None,
+        mark_completed_if_reached: bool = True,
+        tz_name: str = "Asia/Kolkata",
+    ) -> dict[str, Any]:
+        """Recompute true Accepted and Attempted counts strictly from problem_attempts."""
+        aid = self._resolve_account_id(account_id)
+        now = _utc_or_app_iso(tz_name)
+        with self._atomic_write() as conn:
+            accepted_cnt, attempted_cnt, latest_pid = self._compute_daily_counts(
+                conn, aid, local_execution_date
+            )
+            acct_row = conn.execute(
+                "SELECT daily_target_count FROM accounts WHERE id = ?", (aid,)
+            ).fetchone()
+            target = max(
+                1,
+                int(daily_target if daily_target is not None else (acct_row["daily_target_count"] if acct_row else 5)),
+            )
+            existing = conn.execute(
+                "SELECT * FROM daily_execution_log WHERE account_id = ? AND local_execution_date = ?",
+                (aid, local_execution_date),
+            ).fetchone()
+            pid_to_store = last_problem_id if last_problem_id is not None else latest_pid
+            if existing is None:
+                status = "TARGET_COMPLETED" if (mark_completed_if_reached and accepted_cnt >= target) else "WAITING_FOR_DAILY_RUN"
+                completed_at = now if status == "TARGET_COMPLETED" else ""
+                conn.execute(
+                    """
+                    INSERT INTO daily_execution_log (
+                        account_id, local_execution_date, started_at, completed_at, status,
+                        daily_target, accepted_count, attempted_count, last_problem_id,
+                        error_details, trigger_source, owner_pid, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'manual', 0, ?)
+                    """,
+                    (
+                        aid,
+                        local_execution_date,
+                        now if attempted_cnt > 0 else "",
+                        completed_at,
+                        status,
+                        target,
+                        accepted_cnt,
+                        attempted_cnt,
+                        pid_to_store,
+                        now,
+                    ),
+                )
+            else:
+                ex = dict(existing)
+                new_status = str(ex["status"])
+                completed_at = str(ex["completed_at"] or "")
+                if mark_completed_if_reached and accepted_cnt >= target:
+                    new_status = "TARGET_COMPLETED"
+                    if not completed_at:
+                        completed_at = now
+                conn.execute(
+                    """
+                    UPDATE daily_execution_log
+                    SET accepted_count = ?,
+                        attempted_count = ?,
+                        daily_target = ?,
+                        status = ?,
+                        completed_at = ?,
+                        last_problem_id = CASE WHEN ? != '' THEN ? ELSE last_problem_id END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        accepted_cnt,
+                        attempted_cnt,
+                        target,
+                        new_status,
+                        completed_at,
+                        pid_to_store,
+                        pid_to_store,
+                        now,
+                        int(ex["id"]),
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM daily_execution_log WHERE account_id = ? AND local_execution_date = ?",
+                (aid, local_execution_date),
+            ).fetchone()
+            return dict(row)
+
+    def get_daily_execution(
+        self, account_id: int | None, local_execution_date: str
+    ) -> dict[str, Any] | None:
+        aid = self._resolve_account_id(account_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM daily_execution_log
+                WHERE account_id = ? AND local_execution_date = ?
+                """,
+                (aid, local_execution_date),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_daily_executions(
+        self, limit: int = 30, account_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if account_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT d.*, a.display_name AS account_name
+                    FROM daily_execution_log d
+                    LEFT JOIN accounts a ON d.account_id = a.id
+                    WHERE d.account_id = ?
+                    ORDER BY d.local_execution_date DESC, d.id DESC LIMIT ?
+                    """,
+                    (int(account_id), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT d.*, a.display_name AS account_name
+                    FROM daily_execution_log d
+                    LEFT JOIN accounts a ON d.account_id = a.id
+                    ORDER BY d.local_execution_date DESC, d.id DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_schema_migrations(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM schema_migrations ORDER BY version ASC").fetchall()
+            return [dict(r) for r in rows]
 
     def get_recent_runs(self, limit: int = 20, account_id: int | None = None, *, all_accounts: bool = False) -> list[dict[str, Any]]:
         with self._connect() as conn:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -48,6 +49,9 @@ from src.leetcode_client import (
     ContestRestrictedError,
     ExecutionResult,
     LanguageSelectionError,
+    ProblemCandidate,
+    RateLimitError,
+    TransientNetworkError,
     check_existing_submission_verdict,
     fetch_unsolved_candidates,
     inject_c_code_into_editor,
@@ -103,6 +107,47 @@ SUBMISSION_STATUS_VALUES = (
     "Compilation Error",
     "Submission Failed",
 )
+
+DAILY_EXECUTION_STATES = (
+    "WAITING_FOR_DAILY_RUN",
+    "RUNNING",
+    "PAUSED_FOR_CAPTCHA",
+    "PAUSED_FOR_AUTHENTICATION",
+    "RECOVERING",
+    "TARGET_COMPLETED",
+    "PROBLEM_POOL_EXHAUSTED",
+    "FAILED",
+)
+
+
+def _call_with_network_backoff(
+    fn: Callable[[], T],
+    *,
+    max_retries: int = 3,
+    log: logging.Logger | None = None,
+    step_label: str = "network call",
+) -> T:
+    """Retry temporary network/5xx errors with bounded exponential backoff."""
+    delay = 1.0
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except TransientNetworkError as exc:
+            if attempt >= max_retries or is_stop_requested():
+                raise
+            wait_s = min(8.0, delay)
+            if log:
+                log.warning(
+                    "Temporary network error during %s (%s/%s): %s. Retrying in %.1fs...",
+                    step_label,
+                    attempt + 1,
+                    max_retries,
+                    exc,
+                    wait_s,
+                )
+            time.sleep(wait_s)
+            delay *= 2.0
+    raise TransientNetworkError(f"Exhausted retries during {step_label}")
 
 
 def is_contest_url(url: str) -> bool:
@@ -275,6 +320,14 @@ def _pause_and_resume_on_challenge(
         )
         if run_id is not None:
             db.update_run(run_id, status=status_code, summary=acct_msg, error_message=reason)
+        run_date_local = today_date_str(tz_name)
+        db.update_daily_execution(
+            account_id,
+            run_date_local,
+            status="PAUSED_FOR_CAPTCHA",
+            error_details=acct_msg,
+            tz_name=tz_name,
+        )
         if attempt_id is not None:
             db.update_attempt(
                 attempt_id,
@@ -318,6 +371,13 @@ def _pause_and_resume_on_challenge(
     )
     if run_id is not None:
         db.update_run(run_id, status="running", summary=resume_message, error_message="")
+    db.update_daily_execution(
+        account_id,
+        today_date_str(tz_name),
+        status="RUNNING",
+        error_details="",
+        tz_name=tz_name,
+    )
     if test_one_state is not None:
         test_one_state["status"] = prev_t1_status or resume_status
         test_one_state["message"] = resume_message
@@ -465,12 +525,6 @@ def _execute_account_workflow(
 
     acct_log = get_account_logger(aid)
     run_date = today_date_str(settings.app_timezone)
-    run_id = db.create_run(
-        run_date=run_date,
-        trigger_source=trigger_source,
-        target_count=target_count,
-        account_id=aid,
-    )
 
     def _update_batch(
         *,
@@ -499,17 +553,71 @@ def _execute_account_workflow(
                 if acct_msg is not None:
                     item["message"] = acct_msg
 
+    # Persistent once-per-day execution lock (atomic SQLite transaction per account + local date)
+    acquired, daily_row, claim_reason = db.claim_daily_execution(
+        aid,
+        run_date,
+        target_count,
+        trigger_source=trigger_source,
+        tz_name=settings.app_timezone,
+    )
+    if not acquired:
+        accepted_now = len(db.get_today_accepted_slugs(run_date, account_id=aid))
+        attempted_now = len(db.get_today_latest_per_problem(run_date, account_id=aid))
+        if claim_reason == "already_completed_today":
+            ret_status = "completed"
+            msg = f"[{acct_name}] Daily target already met ({accepted_now}/{target_count} Accepted today)."
+            batch_status = "completed"
+        elif claim_reason == "already_running":
+            ret_status = "already_running"
+            msg = f"[{acct_name}] Daily execution is already active in another process."
+            batch_status = "running"
+        else:
+            ret_status = "skipped_already_executed"
+            msg = (
+                f"[{acct_name}] Daily execution already recorded today "
+                f"(status={daily_row.get('status')}, accepted={accepted_now}/{target_count}); "
+                "skipping duplicate automatic trigger."
+            )
+            batch_status = "skipped"
+        acct_log.info(msg)
+        _update_batch(
+            completed=accepted_now,
+            remaining=max(0, target_count - accepted_now),
+            acct_status=batch_status,
+            acct_msg=msg,
+        )
+        return RunSummary(
+            run_id=None,
+            run_date=run_date,
+            status=ret_status,
+            attempted=attempted_now,
+            accepted=accepted_now,
+            target=target_count,
+            message=msg,
+            account_id=aid,
+            account_name=acct_name,
+        )
+
+    is_recovering = claim_reason == "recovering_interrupted"
+    run_id = db.create_run(
+        run_date=run_date,
+        trigger_source=trigger_source,
+        target_count=target_count,
+        account_id=aid,
+    )
+
     _update_batch(
         current_problem="",
-        completed=0,
-        remaining=target_count,
+        completed=len(db.get_today_accepted_slugs(run_date, account_id=aid)),
+        remaining=max(0, target_count - len(db.get_today_accepted_slugs(run_date, account_id=aid))),
         acct_status="running",
-        acct_msg="Starting...",
+        acct_msg="Recovering interrupted run..." if is_recovering else "Starting...",
     )
     set_automation_state(
         db,
         status="running",
-        message=f"[{acct_name}] Starting LeetCode C automation...",
+        message=f"[{acct_name}] {'Recovering interrupted' if is_recovering else 'Starting'} LeetCode C automation...",
         mode=mode_label,
         account_id=aid,
         account_name=acct_name,
@@ -522,6 +630,8 @@ def _execute_account_workflow(
     summary_msg = ""
     report_path = ""
     ready_count = 0
+    total_today_accepted = len(db.get_today_accepted_slugs(run_date, account_id=aid))
+    last_problem_id_seen = str(daily_row.get("last_problem_id") or "")
 
     def refresh_report(status_label: str) -> str:
         attempts = db.get_today_latest_per_problem(run_date, account_id=aid)
@@ -555,26 +665,22 @@ def _execute_account_workflow(
                 tz_name=settings.app_timezone,
             )
             report_path = refresh_report(final_status)
+            finished_iso = now_in_app_tz(settings.app_timezone).isoformat(timespec="seconds")
             db.update_run(
                 run_id,
                 status=final_status,
-                finished_at=now_in_app_tz(settings.app_timezone).isoformat(timespec="seconds"),
+                finished_at=finished_iso,
                 summary=msg,
                 error_message=msg,
                 report_path=report_path,
             )
-            db.update_account(
-                aid,
-                last_run_at=now_in_app_tz(settings.app_timezone).isoformat(timespec="seconds"),
-                last_run_status=final_status,
-                last_error=msg,
-            )
+            db.update_account(aid, last_run_at=finished_iso, last_run_status=final_status, last_error=msg)
             return RunSummary(
                 run_id=run_id,
                 run_date=run_date,
                 status=final_status,
                 attempted=0,
-                accepted=0,
+                accepted=total_today_accepted,
                 target=target_count,
                 message=msg,
                 report_path=report_path,
@@ -582,20 +688,16 @@ def _execute_account_workflow(
                 account_name=acct_name,
             )
 
-        # 2. Check today's already-completed progress for THIS account only
+        # 2. Check today's already-accepted progress strictly from genuine Accepted verdicts
         today_latest = db.get_today_latest_per_problem(run_date, account_id=aid)
-        today_completed = (
-            db.get_today_accepted_slugs(run_date, account_id=aid)
-            if allow_auto_submit
-            else db.get_today_completed_slugs(run_date, account_id=aid)
-        )
+        today_accepted = db.get_today_accepted_slugs(run_date, account_id=aid)
         today_attempted_slugs = {r["title_slug"] for r in today_latest}
 
-        if len(today_completed) >= target_count:
+        if len(today_accepted) >= target_count:
             summary_msg = (
-                f"[{acct_name}] Daily target already met ({len(today_completed)}/{target_count} today)."
+                f"[{acct_name}] Daily target already met ({len(today_accepted)}/{target_count} Accepted today)."
             )
-            _update_batch(completed=len(today_completed), remaining=0, acct_status="completed", acct_msg=summary_msg)
+            _update_batch(completed=len(today_accepted), remaining=0, acct_status="completed", acct_msg=summary_msg)
             set_automation_state(
                 db,
                 status="accepted",
@@ -613,7 +715,7 @@ def _execute_account_workflow(
                 status="completed",
                 finished_at=finished_iso,
                 attempted_count=0,
-                accepted_count=len(db.get_today_accepted_slugs(run_date, account_id=aid)),
+                accepted_count=len(today_accepted),
                 summary=summary_msg,
                 report_path=report_path,
             )
@@ -623,43 +725,7 @@ def _execute_account_workflow(
                 run_date=run_date,
                 status="completed",
                 attempted=0,
-                accepted=len(db.get_today_accepted_slugs(run_date, account_id=aid)),
-                target=target_count,
-                message=summary_msg,
-                report_path=report_path,
-                account_id=aid,
-                account_name=acct_name,
-            )
-
-        if allow_retries:
-            needed = max(0, target_count - len(today_completed))
-        else:
-            needed = max(0, target_count - len(today_attempted_slugs))
-
-        if needed == 0:
-            summary_msg = (
-                f"[{acct_name}] Today already has {len(today_attempted_slugs)} attempted problems "
-                f"({len(today_completed)} completed)."
-            )
-            _update_batch(completed=len(today_completed), remaining=0, acct_status="completed", acct_msg=summary_msg)
-            report_path = refresh_report("completed")
-            finished_iso = now_in_app_tz(settings.app_timezone).isoformat(timespec="seconds")
-            db.update_run(
-                run_id,
-                status="completed",
-                finished_at=finished_iso,
-                attempted_count=0,
-                accepted_count=len(db.get_today_accepted_slugs(run_date, account_id=aid)),
-                summary=summary_msg,
-                report_path=report_path,
-            )
-            db.update_account(aid, last_run_at=finished_iso, last_run_status="completed", last_error="")
-            return RunSummary(
-                run_id=run_id,
-                run_date=run_date,
-                status="completed",
-                attempted=0,
-                accepted=len(db.get_today_accepted_slugs(run_date, account_id=aid)),
+                accepted=len(today_accepted),
                 target=target_count,
                 message=summary_msg,
                 report_path=report_path,
@@ -671,6 +737,12 @@ def _execute_account_workflow(
         ai_engine = AISolutionEngine(settings)
         run_attempted = 0
         run_completed = 0
+        consec_gen_failures = 0
+        run_start_mono = time.monotonic()
+        max_exec_secs = max(60, int(settings.max_execution_minutes) * 60)
+        max_run_attempts = int(settings.max_attempts_per_daily_run)
+        max_consec_gen_fail = int(settings.max_consecutive_gen_failures)
+        max_net_retries = int(settings.max_network_retries)
 
         with open_persistent_chrome(headless=False, profile_dir=profile_dir) as (_pw, _ctx, page):
             def _verify_login() -> Any:
@@ -681,7 +753,12 @@ def _execute_account_workflow(
                 return sess
 
             session = _run_step_with_captcha_pause(
-                _verify_login,
+                lambda: _call_with_network_backoff(
+                    _verify_login,
+                    max_retries=max_net_retries,
+                    log=acct_log,
+                    step_label="login verification",
+                ),
                 page=page,
                 db=db,
                 mode=mode_label,
@@ -742,60 +819,232 @@ def _execute_account_workflow(
                     account_name=acct_name,
                 )
 
-            acct_log.info("Authenticated as '%s'. Selecting %d unsolved problems...", session.username, needed)
-
-            # 4. Select unsolved problems strictly from THIS account's history
-            excluded_slugs = (
-                db.get_solved_slugs(account_id=aid)
-                if allow_retries
-                else db.get_attempted_slugs(account_id=aid)
-            )
-            excluded_slugs = set(excluded_slugs) | set(today_attempted_slugs)
-
-            diff_targets = plan_difficulty_targets(
-                total_accepted=db.get_total_accepted_count(account_id=aid),
-                count=needed + 3,
-                difficulty_mode=difficulty_mode,
-            )
-            candidates = _run_step_with_captcha_pause(
-                lambda: fetch_unsolved_candidates(
-                    page,
-                    excluded_slugs=excluded_slugs,
-                    difficulty_targets=diff_targets,
-                ),
-                page=page,
-                db=db,
-                mode=mode_label,
-                resume_status="running",
-                resume_message=f"[{acct_name}] Selecting unsolved problems...",
-                account_id=aid,
-                account_name=acct_name,
-                run_id=run_id,
-                batch_progress=batch_progress,
-                tz_name=settings.app_timezone,
-            )
-
-            if not candidates:
-                msg = f"[{acct_name}] No eligible unsolved LeetCode problems were found."
+            # Safeguard: Account mismatch detection before touching any problems
+            expected_user = str(account.get("leetcode_username") or "").strip()
+            actual_user = str(getattr(session, "username", "") or "").strip()
+            if expected_user and actual_user and expected_user.lower() != actual_user.lower():
+                msg = (
+                    f"[{acct_name}] Account mismatch detected: expected '{expected_user}', "
+                    f"but Chrome is logged in as '{actual_user}'. Stopping safely without submitting."
+                )
                 blockers.append(msg)
-                final_status = "completed"
+                final_status = "account_mismatch"
                 summary_msg = msg
+                _update_batch(acct_status="failed", acct_msg=msg)
+                set_automation_state(
+                    db,
+                    status="failed",
+                    message=msg,
+                    mode=mode_label,
+                    account_id=aid,
+                    account_name=acct_name,
+                    batch_progress=batch_progress,
+                    tz_name=settings.app_timezone,
+                )
+                report_path = refresh_report(final_status)
+                finished_iso = now_in_app_tz(settings.app_timezone).isoformat(timespec="seconds")
+                db.update_run(
+                    run_id,
+                    status=final_status,
+                    finished_at=finished_iso,
+                    summary=msg,
+                    error_message=msg,
+                    report_path=report_path,
+                )
+                db.update_account(aid, last_run_at=finished_iso, last_run_status=final_status, last_error=msg)
+                return RunSummary(
+                    run_id=run_id,
+                    run_date=run_date,
+                    status=final_status,
+                    attempted=0,
+                    accepted=len(db.get_today_accepted_slugs(run_date, account_id=aid)),
+                    target=target_count,
+                    message=msg,
+                    report_path=report_path,
+                    account_id=aid,
+                    account_name=acct_name,
+                )
 
-            processed_for_run = 0
-            for cand in candidates:
-                if processed_for_run >= needed:
+            # Safe interruption recovery: reconcile any uncertain submitted attempts without re-submitting
+            unresolved_reconciliation = False
+            if is_recovering:
+                uncertain_attempts = [
+                    r
+                    for r in today_latest
+                    if str(r.get("submission_id") or "").strip()
+                    and str(r.get("submission_status") or "") in ("SUBMITTED", "Judging", "Submitting")
+                ]
+                audit_mgr = _workflow_audit_mgr(db, settings)
+                for uatt in uncertain_attempts:
+                    sid = str(uatt["submission_id"]).strip()
+                    uatt_id = int(uatt["id"])
+                    acct_log.info("Recovery checking uncertain submission_id=%s for %s", sid, uatt.get("title_slug"))
+                    rec = _call_with_network_backoff(
+                        lambda s=sid: check_existing_submission_verdict(page, s),
+                        max_retries=max_net_retries,
+                        log=acct_log,
+                        step_label=f"recovery check submission {sid}",
+                    )
+                    if rec.verdict and rec.verdict != "Unverified (Timeout)":
+                        mapped_rec_status = map_verdict_to_submission_status(rec.verdict)
+                        db.update_attempt(
+                            uatt_id,
+                            verdict=rec.verdict,
+                            submission_status=mapped_rec_status,
+                            runtime_ms=rec.runtime_ms,
+                            memory_mb=rec.memory_mb,
+                            error_details=rec.error_details,
+                        )
+                        audit_mgr._record_audit(
+                            account_id=aid,
+                            attempt_id=uatt_id,
+                            problem_id=str(uatt.get("problem_id") or ""),
+                            title_slug=str(uatt.get("title_slug") or ""),
+                            problem_title=str(uatt.get("title") or ""),
+                            problem_url=str(uatt.get("problem_url") or ""),
+                            status=map_verdict_to_state(rec.verdict),
+                            validation_result="interruption_reconciled",
+                            submission_authorization="automated_recovery",
+                            submission_result=f"{rec.verdict} (id={sid})",
+                            error_details=rec.error_details,
+                        )
+                        db.sync_daily_execution_counts(
+                            aid,
+                            run_date,
+                            last_problem_id=str(uatt.get("problem_id") or ""),
+                            tz_name=settings.app_timezone,
+                        )
+                    else:
+                        msg = (
+                            f"[{acct_name}] Recovery paused: submission ID {sid} for "
+                            f"{uatt.get('title')} is still unverified and requires reconciliation before continuing."
+                        )
+                        blockers.append(msg)
+                        final_status = "needs_reconciliation"
+                        summary_msg = msg
+                        unresolved_reconciliation = True
+                        break
+
+            # Refresh accepted & excluded sets after any recovery reconciliation
+            today_accepted = db.get_today_accepted_slugs(run_date, account_id=aid)
+            acct_log.info(
+                "Authenticated as '%s'. Adaptive loop starting (%d/%d Accepted today, allow_auto_submit=%s)...",
+                session.username,
+                len(today_accepted),
+                target_count,
+                allow_auto_submit,
+            )
+
+            # 4. Adaptive problem-solving loop strictly isolated to THIS account's history
+            excluded_slugs = (
+                set(db.get_solved_slugs(account_id=aid))
+                if allow_retries
+                else set(db.get_attempted_slugs(account_id=aid))
+            )
+            excluded_slugs |= set(today_attempted_slugs) | set(today_accepted)
+            seen_in_this_run: set[str] = set()
+            candidate_queue: list[ProblemCandidate] = []
+
+            while not unresolved_reconciliation:
+                accepted_slugs_now = db.get_today_accepted_slugs(run_date, account_id=aid)
+                accepted_today = len(accepted_slugs_now)
+                excluded_slugs |= accepted_slugs_now | seen_in_this_run
+
+                if accepted_today >= target_count:
+                    final_status = "completed"
+                    break
+                if not allow_auto_submit and (accepted_today + ready_count) >= target_count:
+                    final_status = "completed"
                     break
                 if is_stop_requested():
                     final_status = "cancelled"
                     blockers.append("Run cancelled by user via Stop button.")
                     break
+                if run_attempted >= max_run_attempts:
+                    final_status = "max_attempts_reached"
+                    msg = (
+                        f"[{acct_name}] Stopped after reaching MAX_ATTEMPTS_PER_DAILY_RUN={max_run_attempts} "
+                        f"({accepted_today}/{target_count} Accepted)."
+                    )
+                    blockers.append(msg)
+                    summary_msg = msg
+                    break
+                if (time.monotonic() - run_start_mono) >= max_exec_secs:
+                    final_status = "timeout"
+                    msg = (
+                        f"[{acct_name}] Stopped after reaching MAX_EXECUTION_MINUTES={settings.max_execution_minutes}m "
+                        f"({accepted_today}/{target_count} Accepted)."
+                    )
+                    blockers.append(msg)
+                    summary_msg = msg
+                    break
+                if consec_gen_failures >= max_consec_gen_fail:
+                    final_status = "generation_failures_limit"
+                    msg = (
+                        f"[{acct_name}] Stopped after {consec_gen_failures} consecutive AI generation failures "
+                        f"({accepted_today}/{target_count} Accepted)."
+                    )
+                    blockers.append(msg)
+                    summary_msg = msg
+                    break
+
+                if not candidate_queue:
+                    progress_now = accepted_today if allow_auto_submit else (accepted_today + ready_count)
+                    remaining_goal = max(1, target_count - progress_now)
+                    fetch_count = min(remaining_goal + 4, max(1, max_run_attempts - run_attempted))
+                    diff_targets = plan_difficulty_targets(
+                        total_accepted=db.get_total_accepted_count(account_id=aid),
+                        count=fetch_count,
+                        difficulty_mode=difficulty_mode,
+                    )
+                    fetched = _run_step_with_captcha_pause(
+                        lambda dt=diff_targets, ex=set(excluded_slugs): _call_with_network_backoff(
+                            lambda: fetch_unsolved_candidates(
+                                page,
+                                excluded_slugs=ex,
+                                difficulty_targets=dt,
+                            ),
+                            max_retries=max_net_retries,
+                            log=acct_log,
+                            step_label="fetching unsolved candidates",
+                        ),
+                        page=page,
+                        db=db,
+                        mode=mode_label,
+                        resume_status="running",
+                        resume_message=f"[{acct_name}] Selecting next unsolved problem...",
+                        account_id=aid,
+                        account_name=acct_name,
+                        run_id=run_id,
+                        batch_progress=batch_progress,
+                        tz_name=settings.app_timezone,
+                    )
+                    candidate_queue = [
+                        c for c in (fetched or []) if c.title_slug not in excluded_slugs
+                    ]
+                    if not candidate_queue:
+                        msg = (
+                            f"[{acct_name}] Eligible problem pool exhausted: "
+                            f"{accepted_today}/{target_count} Accepted ({max(0, target_count - accepted_today)} remaining)."
+                        )
+                        blockers.append(msg)
+                        final_status = "problem_pool_exhausted"
+                        summary_msg = msg
+                        break
+
+                cand = candidate_queue.pop(0)
+                if cand.title_slug in excluded_slugs:
+                    continue
+                seen_in_this_run.add(cand.title_slug)
+                excluded_slugs.add(cand.title_slug)
 
                 prob_label = f"{cand.problem_id}. {cand.title}"
+                last_problem_id_seen = str(cand.problem_id or "")
                 acct_log.info("Opening %s (%s)", prob_label, cand.difficulty)
                 _update_batch(
                     current_problem=prob_label,
-                    completed=run_completed,
-                    remaining=max(0, needed - run_completed),
+                    completed=accepted_today if allow_auto_submit else run_completed,
+                    remaining=max(0, target_count - (accepted_today if allow_auto_submit else ready_count)),
                     acct_msg=f"Opening {prob_label}...",
                 )
                 set_automation_state(
@@ -810,7 +1059,12 @@ def _execute_account_workflow(
                     tz_name=settings.app_timezone,
                 )
                 details = _run_step_with_captcha_pause(
-                    lambda c=cand: open_and_read_problem(page, c),
+                    lambda c=cand: _call_with_network_backoff(
+                        lambda: open_and_read_problem(page, c),
+                        max_retries=max_net_retries,
+                        log=acct_log,
+                        step_label=f"reading {prob_label}",
+                    ),
                     page=page,
                     db=db,
                     mode=mode_label,
@@ -826,7 +1080,6 @@ def _execute_account_workflow(
                 if details is None:
                     continue
 
-                processed_for_run += 1
                 run_attempted += 1
                 attempt_id = db.create_attempt(
                     run_id=run_id,
@@ -861,6 +1114,7 @@ def _execute_account_workflow(
                         starter_code=details.c_starter_code,
                         sample_tests=details.sample_tests,
                     )
+                    consec_gen_failures = 0
                     db.update_attempt(
                         attempt_id,
                         c_solution=solution.c_code,
@@ -1148,13 +1402,18 @@ def _execute_account_workflow(
                                 else:
                                     acct_log.warning("[%s] %s: %s", sub_res.verdict, prob_label, err_detail[:200])
 
+                    acc_now = len(db.get_today_accepted_slugs(run_date, account_id=aid))
+                    prog_now = acc_now if allow_auto_submit else (acc_now + ready_count)
                     _update_batch(
                         current_problem=prob_label,
-                        completed=run_completed,
-                        remaining=max(0, needed - run_completed),
+                        completed=prog_now,
+                        remaining=max(0, target_count - prog_now),
                     )
                 except LanguageSelectionError as exc:
                     db.update_attempt(attempt_id, verdict="Language Error", submission_status="Submission Failed", error_details=str(exc))
+                    raise
+                except RateLimitError as exc:
+                    db.update_attempt(attempt_id, verdict="Rate Limited", submission_status="Submission Failed", error_details=str(exc))
                     raise
                 except ContestRestrictedError as exc:
                     db.update_attempt(attempt_id, verdict="Contest Restricted", submission_status="Submission Failed", error_details=str(exc))
@@ -1166,22 +1425,66 @@ def _execute_account_workflow(
                     db.update_attempt(attempt_id, verdict="Verification Unresolved", submission_status="Submission Failed", error_details=str(exc))
                     raise
                 except (AIProviderError, AIConfigError) as exc:
-                    acct_log.error("AI error on %s: %s", details.title_slug, exc)
+                    consec_gen_failures += 1
+                    acct_log.error("AI error on %s (%d consecutive): %s", details.title_slug, consec_gen_failures, exc)
                     db.update_attempt(attempt_id, verdict="AI Error", submission_status="Submission Failed", error_details=str(exc))
+                except TransientNetworkError as exc:
+                    acct_log.warning("Network error on %s: %s", details.title_slug, exc)
+                    db.update_attempt(attempt_id, verdict="Network Error", submission_status="Submission Failed", error_details=str(exc))
                 except Exception as exc:
                     acct_log.exception("Error processing %s: %s", details.title_slug, exc)
                     db.update_attempt(attempt_id, verdict="Error", submission_status="Submission Failed", error_details=str(exc))
                 finally:
+                    accepted_now = len(db.get_today_accepted_slugs(run_date, account_id=aid))
+                    total_today_accepted = accepted_now
                     db.update_run(
                         run_id,
                         attempted_count=run_attempted,
-                        accepted_count=len(db.get_today_accepted_slugs(run_date, account_id=aid)),
+                        accepted_count=accepted_now,
+                    )
+                    db.sync_daily_execution_counts(
+                        aid,
+                        run_date,
+                        daily_target=target_count,
+                        last_problem_id=last_problem_id_seen,
+                        mark_completed_if_reached=True,
+                        tz_name=settings.app_timezone,
                     )
                     refresh_report("running")
 
     except VerificationUnresolvedError as exc:
         final_status = "verification_unresolved"
         summary_msg = str(exc)
+        blockers.append(summary_msg)
+        set_automation_state(
+            db,
+            status="failed",
+            message=summary_msg,
+            mode=mode_label,
+            account_id=aid,
+            account_name=acct_name,
+            batch_progress=batch_progress,
+            tz_name=settings.app_timezone,
+        )
+        acct_log.warning(summary_msg)
+    except RateLimitError as exc:
+        final_status = "rate_limited"
+        summary_msg = f"[{acct_name}] Rate limited by LeetCode; paused safely: {exc}"
+        blockers.append(summary_msg)
+        set_automation_state(
+            db,
+            status="failed",
+            message=summary_msg,
+            mode=mode_label,
+            account_id=aid,
+            account_name=acct_name,
+            batch_progress=batch_progress,
+            tz_name=settings.app_timezone,
+        )
+        acct_log.warning(summary_msg)
+    except TransientNetworkError as exc:
+        final_status = "network_error"
+        summary_msg = f"[{acct_name}] Temporary network failure persisted after {settings.max_network_retries} retries: {exc}"
         blockers.append(summary_msg)
         set_automation_state(
             db,
@@ -1266,21 +1569,68 @@ def _execute_account_workflow(
         )
     finally:
         total_today_accepted = len(db.get_today_accepted_slugs(run_date, account_id=aid))
-        total_today_completed = len(db.get_today_completed_slugs(run_date, account_id=aid))
+        total_today_attempted = len(db.get_today_latest_per_problem(run_date, account_id=aid))
         if not summary_msg:
             if allow_auto_submit:
                 summary_msg = (
-                    f"[{acct_name}] Finished ({final_status}): {total_today_accepted}/{target_count} Accepted today."
+                    f"[{acct_name}] Finished ({final_status}): {total_today_accepted}/{target_count} Accepted today "
+                    f"({total_today_attempted} attempted)."
                 )
             else:
                 summary_msg = (
-                    f"[{acct_name}] Finished ({final_status}): {ready_count} solution(s) sample-tested and ready for manual submit "
-                    f"({total_today_completed}/{target_count} completed today)."
+                    f"[{acct_name}] Staged {ready_count} solution(s) awaiting manual submission "
+                    f"({total_today_accepted}/{target_count} genuine Accepted today)."
                 )
+        finished_iso = now_in_app_tz(settings.app_timezone).isoformat(timespec="seconds")
+
+        if total_today_accepted >= target_count:
+            end_daily_status = "TARGET_COMPLETED"
+            completed_iso = finished_iso
+        elif final_status == "login_required":
+            end_daily_status = "PAUSED_FOR_AUTHENTICATION"
+            completed_iso = ""
+        elif final_status == "verification_unresolved":
+            end_daily_status = "PAUSED_FOR_CAPTCHA"
+            completed_iso = ""
+        elif final_status == "problem_pool_exhausted":
+            end_daily_status = "PROBLEM_POOL_EXHAUSTED"
+            completed_iso = finished_iso
+        elif final_status == "needs_reconciliation":
+            end_daily_status = "RECOVERING"
+            completed_iso = ""
+        elif not allow_auto_submit and ready_count > 0 and final_status == "completed":
+            # Never mark TARGET_COMPLETED without genuine Accepted verdicts >= target_count
+            end_daily_status = "WAITING_FOR_DAILY_RUN"
+            completed_iso = ""
+        else:
+            end_daily_status = "FAILED"
+            completed_iso = ""
+
+        db.sync_daily_execution_counts(
+            aid,
+            run_date,
+            daily_target=target_count,
+            last_problem_id=last_problem_id_seen,
+            mark_completed_if_reached=True,
+            tz_name=settings.app_timezone,
+        )
+        db.update_daily_execution(
+            aid,
+            run_date,
+            status=end_daily_status,
+            daily_target=target_count,
+            accepted_count=total_today_accepted,
+            last_problem_id=last_problem_id_seen,
+            error_details="\n".join(blockers),
+            completed_at=completed_iso,
+            owner_pid=0,
+            tz_name=settings.app_timezone,
+        )
+
         if final_status == "completed":
             set_automation_state(
                 db,
-                status="accepted" if (total_today_accepted > 0 or ready_count > 0) else "failed",
+                status="accepted" if total_today_accepted > 0 else ("awaiting_approval" if ready_count > 0 else "failed"),
                 message=summary_msg,
                 mode=mode_label,
                 account_id=aid,
@@ -1289,13 +1639,12 @@ def _execute_account_workflow(
                 tz_name=settings.app_timezone,
             )
         _update_batch(
-            completed=total_today_completed,
-            remaining=max(0, target_count - total_today_completed),
+            completed=total_today_accepted,
+            remaining=max(0, target_count - total_today_accepted),
             acct_status=final_status,
             acct_msg=summary_msg,
         )
         report_path = refresh_report(final_status)
-        finished_iso = now_in_app_tz(settings.app_timezone).isoformat(timespec="seconds")
         db.update_run(
             run_id,
             status=final_status,
@@ -1316,7 +1665,7 @@ def _execute_account_workflow(
         run_id=run_id,
         run_date=run_date,
         status=final_status,
-        attempted=len(db.get_today_latest_per_problem(run_date, account_id=aid)),
+        attempted=total_today_attempted,
         accepted=total_today_accepted,
         target=target_count,
         message=summary_msg,
@@ -2162,6 +2511,12 @@ def approve_and_submit_attempt(attempt_id: int) -> dict[str, Any]:
                     last_run_status="completed",
                     last_error="" if sub_res.passed else (sub_res.error_details or sub_res.verdict),
                 )
+                db.sync_daily_execution_counts(
+                    aid,
+                    run_date,
+                    last_problem_id=str(attempt.get("problem_id") or ""),
+                    tz_name=settings.app_timezone,
+                )
                 done_msg = f"[{acct_name}] {prob_label} — Verdict: {sub_res.verdict}"
                 acct_log.info("Approved attempt #%s result: %s (%s, %s)", attempt_id, sub_res.verdict, sub_res.runtime_ms, sub_res.memory_mb)
                 set_automation_state(
@@ -2487,6 +2842,12 @@ def submit_approved_test_one(account_id: int | None = None) -> dict[str, Any]:
                     report_path=report_path,
                 )
                 db.update_account(aid, last_run_at=finished_iso, last_run_status="completed", last_error="")
+                db.sync_daily_execution_counts(
+                    aid,
+                    run_date,
+                    last_problem_id=str(state.get("problem_id") or ""),
+                    tz_name=settings.app_timezone,
+                )
 
                 final_auto = "accepted" if sub_res.passed else "failed"
                 done_msg = f"[{acct_name}] Submission complete — Verdict: {sub_res.verdict}"

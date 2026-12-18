@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query
@@ -29,7 +30,13 @@ from src.config import (
 )
 from src.db import Database, compute_code_hash
 from src.lock import is_run_active, is_stop_requested, read_lock_info, request_resume, request_stop
-from src.runner import clear_test_one_state, get_automation_state, get_test_one_state, is_contest_url
+from src.runner import (
+    DAILY_EXECUTION_STATES,
+    clear_test_one_state,
+    get_automation_state,
+    get_test_one_state,
+    is_contest_url,
+)
 from submission.submission_manager import SubmissionManager
 from submission.submission_status import SUBMISSION_STATUSES, SubmissionState
 
@@ -117,6 +124,46 @@ def get_dashboard_state(account_id: int | None = Query(default=None)) -> dict[st
     )
     report_content = report_file.read_text(encoding="utf-8") if report_file.exists() else ""
 
+    daily_row = db.get_daily_execution(aid, today_str)
+    target_cnt = int(active_acct.get("daily_target_count") or settings.daily_target_count)
+    accepted_cnt = len(today_accepted)
+    attempted_cnt = len(today_problems)
+    remaining_cnt = max(0, target_cnt - accepted_cnt)
+    auto_state = get_automation_state(db)
+    raw_daily_status = str(
+        (daily_row or {}).get("status")
+        or ("TARGET_COMPLETED" if accepted_cnt >= target_cnt else "WAITING_FOR_DAILY_RUN")
+    )
+    if raw_daily_status == "INTERRUPTED":
+        daily_state = "RECOVERING"
+    elif lock_info and int(auto_state.get("account_id") or aid) == aid and auto_state.get("status") == "awaiting_manual_verification":
+        daily_state = "PAUSED_FOR_CAPTCHA"
+    elif raw_daily_status in DAILY_EXECUTION_STATES:
+        daily_state = raw_daily_status
+    else:
+        daily_state = "FAILED"
+
+    latest_prob = today_problems[-1] if today_problems else None
+    current_problem_label = (
+        str(auto_state.get("problem_title") or "")
+        if lock_info and auto_state.get("problem_title")
+        else (f"{latest_prob.get('problem_id')}. {latest_prob.get('title')}" if latest_prob else "-")
+    )
+    current_problem_status = (
+        str(auto_state.get("label") or auto_state.get("status") or "")
+        if lock_info
+        else (str(latest_prob.get("submission_status") or latest_prob.get("verdict") or daily_state) if latest_prob else daily_state)
+    )
+    tomorrow_str = (datetime.strptime(today_str, "%Y-%m-%d").date() + timedelta(days=1)).strftime("%Y-%m-%d")
+    auto_ran_today = (
+        (daily_row is not None and daily_state not in ("WAITING_FOR_DAILY_RUN", "RECOVERING"))
+        or daily_state == "TARGET_COMPLETED"
+    )
+    next_eligible_date = tomorrow_str if auto_ran_today else today_str
+    last_exec_time = (
+        str((daily_row or {}).get("completed_at") or (daily_row or {}).get("updated_at") or active_acct.get("last_run_at") or "-")
+    )
+
     return {
         "active_account_id": aid,
         "accounts": accounts,
@@ -176,7 +223,27 @@ def get_dashboard_state(account_id: int | None = Query(default=None)) -> dict[st
         "review_attempts": db.get_review_attempts(account_id=aid, limit=30),
         "submission_audit_logs": db.get_submission_audit_logs(account_id=aid, limit=50),
         "submission_env": SubmissionManager(db=db).get_environment_summary(),
-        "automation_state": get_automation_state(db),
+        "automation_state": auto_state,
+        "daily_execution": {
+            "local_execution_date": today_str,
+            "account_id": aid,
+            "account_name": active_acct.get("display_name", ""),
+            "daily_target": target_cnt,
+            "accepted_count": accepted_cnt,
+            "attempted_count": attempted_cnt,
+            "remaining_count": remaining_cnt,
+            "current_problem": current_problem_label,
+            "current_problem_status": current_problem_status,
+            "automation_state": daily_state,
+            "last_execution_time": last_exec_time,
+            "next_eligible_date": next_eligible_date,
+            "safeguards": {
+                "max_attempts_per_daily_run": settings.max_attempts_per_daily_run,
+                "max_consecutive_gen_failures": settings.max_consecutive_gen_failures,
+                "max_network_retries": settings.max_network_retries,
+                "max_execution_minutes": settings.max_execution_minutes,
+            },
+        },
     }
 
 
@@ -878,6 +945,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
+      <div class="card" id="daily-automation-card" style="margin-bottom:20px;">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
+          <div>
+            <div class="card-title" style="margin:0">Daily Automation Status (Adaptive Once-Per-Day Engine)</div>
+            <div class="sub">Continues selecting distinct unsolved problems until genuine LeetCode Accepted verdicts reach the account's daily target (at most one automatic run per local calendar day).</div>
+          </div>
+          <span id="daily-state-badge" class="badge b-muted">WAITING_FOR_DAILY_RUN</span>
+        </div>
+        <div style="display:grid; gap:10px; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); font-size:0.86rem;">
+          <div><div class="sub" style="margin:0">Execution Date</div><strong id="ds-date">-</strong></div>
+          <div><div class="sub" style="margin:0">Selected Account</div><strong id="ds-account">-</strong></div>
+          <div><div class="sub" style="margin:0">Daily Target</div><strong id="ds-target">5</strong></div>
+          <div><div class="sub" style="margin:0">Accepted Count</div><strong id="ds-accepted">0 / 5</strong></div>
+          <div><div class="sub" style="margin:0">Attempted Count</div><strong id="ds-attempted">0</strong></div>
+          <div><div class="sub" style="margin:0">Remaining Problems</div><strong id="ds-remaining">5</strong></div>
+          <div><div class="sub" style="margin:0">Current Problem</div><strong id="ds-problem">-</strong></div>
+          <div><div class="sub" style="margin:0">Problem Status</div><strong id="ds-problem-status">-</strong></div>
+          <div><div class="sub" style="margin:0">Last Execution Time</div><strong id="ds-last-exec">-</strong></div>
+          <div><div class="sub" style="margin:0">Next Eligible Date</div><strong id="ds-next-date">-</strong></div>
+        </div>
+      </div>
+
       <div class="grid">
         <div class="card">
           <div class="card-title">Today's Progress (<span id="card-acct-name">Active</span>)</div>
@@ -1350,7 +1439,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         `).join('');
       }
 
-      // Today's Progress
+      // Today's Progress & Daily Automation Status
+      const ds = data.daily_execution || {};
+      const dsBadge = document.getElementById('daily-state-badge');
+      const dsState = ds.automation_state || 'WAITING_FOR_DAILY_RUN';
+      const dsBadgeMap = {
+        'TARGET_COMPLETED': 'b-green',
+        'RUNNING': 'b-blue',
+        'RECOVERING': 'b-blue',
+        'PAUSED_FOR_CAPTCHA': 'b-orange',
+        'PAUSED_FOR_AUTHENTICATION': 'b-orange',
+        'PROBLEM_POOL_EXHAUSTED': 'b-yellow',
+        'FAILED': 'b-red',
+        'WAITING_FOR_DAILY_RUN': 'b-muted',
+      };
+      dsBadge.className = 'badge ' + (dsBadgeMap[dsState] || 'b-muted');
+      dsBadge.textContent = dsState;
+      document.getElementById('ds-date').textContent = ds.local_execution_date || data.today.date || '-';
+      document.getElementById('ds-account').textContent = ds.account_name || activeAcct.display_name || '-';
+      document.getElementById('ds-target').textContent = String(ds.daily_target ?? data.today.target_count ?? 5);
+      document.getElementById('ds-accepted').textContent = `${ds.accepted_count ?? data.today.accepted_count ?? 0} / ${ds.daily_target ?? data.today.target_count ?? 5}`;
+      document.getElementById('ds-attempted').textContent = String(ds.attempted_count ?? 0);
+      document.getElementById('ds-remaining').textContent = String(ds.remaining_count ?? 0);
+      document.getElementById('ds-problem').textContent = ds.current_problem || '-';
+      document.getElementById('ds-problem-status').textContent = ds.current_problem_status || '-';
+      document.getElementById('ds-last-exec').textContent = ds.last_execution_time || '-';
+      document.getElementById('ds-next-date').textContent = ds.next_eligible_date || '-';
+
       const t = data.today;
       const shownDone = t.completed_count ?? t.accepted_count;
       const pct = Math.min(100, Math.round((shownDone / Math.max(1, t.target_count)) * 100));

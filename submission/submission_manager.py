@@ -936,6 +936,12 @@ class SubmissionManager:
                         account_name=acct_name,
                         is_default_account=is_default,
                     )
+                    self.db.sync_daily_execution_counts(
+                        aid,
+                        run_date,
+                        last_problem_id=str(pid or ""),
+                        tz_name=(self.config.app_settings.app_timezone if self.config.app_settings else "Asia/Kolkata"),
+                    )
                     self.db.update_account(
                         aid,
                         last_run_at=self._now_iso(),
@@ -1171,6 +1177,12 @@ class SubmissionManager:
                         account_id=aid,
                         account_name=acct_name,
                         is_default_account=is_default,
+                    )
+                    self.db.sync_daily_execution_counts(
+                        aid,
+                        run_date,
+                        last_problem_id=str(pid or ""),
+                        tz_name=(self.config.app_settings.app_timezone if self.config.app_settings else "Asia/Kolkata"),
                     )
                     self._record_audit(
                         account_id=aid,

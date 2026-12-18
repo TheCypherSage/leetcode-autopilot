@@ -26,6 +26,14 @@ class ContestRestrictedError(RuntimeError):
     """Raised when a contest URL/context is detected; automated contest submissions are blocked."""
 
 
+class RateLimitError(RuntimeError):
+    """Raised when LeetCode responds with HTTP 429 or explicit rate-limiting."""
+
+
+class TransientNetworkError(RuntimeError):
+    """Raised on temporary network/5xx errors that can be retried with bounded backoff."""
+
+
 @dataclass
 class ProblemCandidate:
     problem_id: str
@@ -122,6 +130,7 @@ def fetch_unsolved_candidates(
     *,
     excluded_slugs: set[str],
     difficulty_targets: list[str],
+    max_pages: int = 8,
 ) -> list[ProblemCandidate]:
     """Query LeetCode GraphQL for free, unsolved algorithm problems matching target difficulties."""
     blocked, reason = detect_human_challenge(page)
@@ -142,54 +151,71 @@ def fetch_unsolved_candidates(
 
         diff_upper = diff_label.upper()
         candidates_for_diff: list[ProblemCandidate] = []
-        # Scan up to 4 pages (offset slightly for variety while keeping high-quality problems)
-        for page_idx in range(4):
+        # Scan up to max_pages pages so skipped/failed problems never prematurely exhaust discovery
+        for page_idx in range(max_pages):
             skip = page_idx * 50
-            data = page.evaluate(
-                """async ({ diffUpper, skip }) => {
-                    const resp = await fetch('/graphql', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        credentials: 'include',
-                        body: JSON.stringify({
-                            query: `query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
-                                problemsetQuestionList: questionList(
-                                    categorySlug: $categorySlug
-                                    limit: $limit
-                                    skip: $skip
-                                    filters: $filters
-                                ) {
-                                    total: totalNum
-                                    questions: data {
-                                        acRate
-                                        difficulty
-                                        frontendQuestionId: questionFrontendId
-                                        paidOnly: isPaidOnly
-                                        status
-                                        title
-                                        titleSlug
+            try:
+                data = page.evaluate(
+                    """async ({ diffUpper, skip }) => {
+                        try {
+                            const resp = await fetch('/graphql', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                credentials: 'include',
+                                body: JSON.stringify({
+                                    query: `query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
+                                        problemsetQuestionList: questionList(
+                                            categorySlug: $categorySlug
+                                            limit: $limit
+                                            skip: $skip
+                                            filters: $filters
+                                        ) {
+                                            total: totalNum
+                                            questions: data {
+                                                acRate
+                                                difficulty
+                                                frontendQuestionId: questionFrontendId
+                                                paidOnly: isPaidOnly
+                                                status
+                                                title
+                                                titleSlug
+                                            }
+                                        }
+                                    }`,
+                                    variables: {
+                                        categorySlug: "algorithms",
+                                        limit: 50,
+                                        skip: skip,
+                                        filters: { difficulty: diffUpper }
                                     }
-                                }
-                            }`,
-                            variables: {
-                                categorySlug: "algorithms",
-                                limit: 50,
-                                skip: skip,
-                                filters: { difficulty: diffUpper }
+                                })
+                            });
+                            if (!resp.ok) {
+                                return { ok: false, status: resp.status };
                             }
-                        })
-                    });
-                    if (!resp.ok) {
-                        return { ok: false, status: resp.status };
-                    }
-                    const json = await resp.json();
-                    return { ok: true, list: json?.data?.problemsetQuestionList || null };
-                }""",
-                {"diffUpper": diff_upper, "skip": skip},
-            )
+                            const json = await resp.json();
+                            return { ok: true, list: json?.data?.problemsetQuestionList || null };
+                        } catch (err) {
+                            return { ok: false, status: 0, error: String(err) };
+                        }
+                    }""",
+                    {"diffUpper": diff_upper, "skip": skip},
+                )
+            except Exception as exc:
+                raise TransientNetworkError(f"GraphQL request failed on page {page_idx}: {exc}") from exc
 
-            if not data.get("ok") or not data.get("list"):
+            status_code = int(data.get("status") or 0)
+            if status_code == 429:
+                raise RateLimitError("LeetCode GraphQL rate limit (HTTP 429) reached.")
+            if not data.get("ok"):
+                if status_code == 0 or status_code >= 500:
+                    raise TransientNetworkError(
+                        f"Temporary GraphQL error HTTP {status_code}: {data.get('error', '')}"
+                    )
                 logger.warning("Failed to fetch %s problem list page skip=%s: %s", diff_label, skip, data)
+                break
+            if not data.get("list"):
+                logger.warning("Empty %s problem list payload at skip=%s", diff_label, skip)
                 break
 
             questions = data["list"].get("questions") or []
@@ -299,7 +325,13 @@ def fetch_unsolved_candidates(
 
 def open_problem_page(page: Page, problem_url: str) -> None:
     """Navigate to a LeetCode problem URL and verify no human-verification gate appeared."""
-    page.goto(problem_url, wait_until="domcontentloaded", timeout=45000)
+    try:
+        page.goto(problem_url, wait_until="domcontentloaded", timeout=45000)
+    except Exception as exc:
+        msg = str(exc)
+        if any(tok in msg for tok in ("Timeout", "ERR_", "net::", "Navigation", "Target closed")):
+            raise TransientNetworkError(f"Problem navigation error: {exc}") from exc
+        raise
     page.wait_for_timeout(1500)
 
     blocked, reason = detect_human_challenge(page)
